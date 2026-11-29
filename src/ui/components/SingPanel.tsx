@@ -261,6 +261,132 @@ function SingActions() {
   );
 }
 
+
+type MidiEvent = { tick: number; note: number; on: boolean; velocity: number; channel: number };
+type MidiTrack = { name: string; events: MidiEvent[] };
+function parseMidi(buffer: ArrayBuffer) {
+  const d = new DataView(buffer);
+  let p = 0;
+  const byte = () => d.getUint8(p++);
+  const u16 = () => { const n = d.getUint16(p); p += 2; return n; };
+  const u32 = () => { const n = d.getUint32(p); p += 4; return n; };
+  const tag = () => String.fromCharCode(byte(), byte(), byte(), byte());
+  const vlq = () => { let n = 0; for (let i = 0; i < 4; i++) { const b = byte(); n = n * 128 + (b & 127); if (!(b & 128)) return n; } throw new Error("Invalid MIDI length"); };
+  if (tag() !== "MThd") throw new Error("Not a MIDI file");
+  const size = u32(), format = u16(), count = u16(), division = u16();
+  if (size < 6 || format > 1 || !division || division & 32768) throw new Error("Only PPQ MIDI format 0/1 is supported");
+  p = 8 + size;
+  const tracks: MidiTrack[] = [];
+  const tempos = [{ tick: 0, us: 500000 }];
+  for (let i = 0; i < count; i++) {
+    if (tag() !== "MTrk") throw new Error("Invalid MIDI track");
+    const length = u32(), end = p + length;
+    if (end > d.byteLength) throw new Error("Truncated MIDI track");
+    let tick = 0, running = 0;
+    const track: MidiTrack = { name: "Track " + (i + 1), events: [] };
+    while (p < end) {
+      tick += vlq();
+      let status = byte();
+      if (status < 128) { p--; status = running; }
+      if (status === 255) {
+        const kind = byte(), len = vlq();
+        if (p + len > end) throw new Error("Invalid MIDI metadata");
+        if (kind === 3) track.name = new TextDecoder().decode(new Uint8Array(buffer, p, len));
+        if (kind === 81 && len === 3) tempos.push({ tick, us: d.getUint8(p)*65536 + d.getUint8(p+1)*256 + d.getUint8(p+2) });
+        p += len;
+        if (kind === 47) break;
+      } else if (status === 240 || status === 247) { const len = vlq(); p += len; running = 0; }
+      else if (status >= 128 && status < 240) {
+        running = status;
+        const kind = status >> 4, note = byte(), velocity = kind === 12 || kind === 13 ? 0 : byte();
+        if ((kind === 8 || kind === 9) && (status & 15) !== 9) track.events.push({ tick, note, velocity, on: kind === 9 && velocity > 0, channel: status & 15 });
+      } else throw new Error("Invalid MIDI event");
+      if (p > end) throw new Error("Truncated MIDI event");
+    }
+    p = end;
+    if (track.events.some(e => e.on)) tracks.push(track);
+  }
+  tempos.sort((a,b) => a.tick-b.tick);
+  const seconds = (tick: number) => {
+    let t = 0, prev = 0, us = 500000;
+    for (const change of tempos) { if (change.tick > tick) break; t += (change.tick-prev)*us/division/1e6; prev = change.tick; us = change.us; }
+    return t + (tick-prev)*us/division/1e6;
+  };
+  if (!tracks.length) throw new Error("No melodic MIDI tracks");
+  return { tracks, seconds };
+}
+
+function MidiAutoplay() {
+  const [file, setFile] = useState<ReturnType<typeof parseMidi> | null>(null);
+  const [track, setTrack] = useState(0);
+  const [speed, setSpeed] = useState(1);
+  const [octave, setOctave] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [error, setError] = useState("");
+  const run = useRef(0);
+  const timer = useRef<number | undefined>(undefined);
+  const held = useRef<number | null>(null);
+  const cancel = () => {
+    run.current++;
+    window.clearTimeout(timer.current);
+    if (held.current !== null) useStore.getState().noteOff(held.current);
+    held.current = null;
+  };
+  const stop = () => { cancel(); setPlaying(false); };
+  useEffect(() => () => cancel(), []);
+  const play = async () => {
+    if (!file) return;
+    stop();
+    stopSinging();
+    const token = ++run.current;
+    setPlaying(true);
+    setError("");
+    try {
+      await useStore.getState().start();
+      if (token !== run.current) return;
+      if (!useStore.getState().started) throw new Error("Audio could not start");
+      useSing.getState().setCursor(0);
+      const events = file.tracks[track].events.map(e => ({ ...e, time: file.seconds(e.tick)*1000/speed }));
+      let index = 0;
+      const start = performance.now();
+      const step = () => {
+        if (token !== run.current) return;
+        const now = performance.now()-start;
+        while (index < events.length && events[index].time <= now+1) {
+          const e = events[index++];
+          const note = Math.max(0, Math.min(127, e.note + octave*12));
+          if (e.on) {
+            if (held.current !== null) useStore.getState().noteOff(held.current);
+            held.current = note;
+            useStore.getState().noteOn(note, e.velocity/127);
+          } else if (held.current === note) {
+            useStore.getState().noteOff(note);
+            held.current = null;
+          }
+        }
+        if (index === events.length) { stop(); return; }
+        timer.current = window.setTimeout(step, Math.max(0, events[index].time-(performance.now()-start)));
+      };
+      step();
+    } catch (e) { if (token === run.current) { stop(); setError(String(e)); } }
+  };
+  return <div style={{display:"flex", flexWrap:"wrap", gap:8, alignItems:"center", paddingTop:8}}>
+    <label>MIDI file <input type="file" accept=".mid,.midi,audio/midi" onChange={async e => {
+      stop(); setFile(null); setError("");
+      const selected = e.target.files?.[0];
+      if (!selected) return;
+      try { if (selected.size > 10000000) throw new Error("MIDI file too large"); setFile(parseMidi(await selected.arrayBuffer())); setTrack(0); } catch (err) { setError(String(err)); }
+    }} /></label>
+    {file && <>
+      <label>Track <select disabled={playing} value={track} onChange={e=>setTrack(Number(e.target.value))}>{file.tracks.map((t,i)=><option key={i} value={i}>{t.name} ({t.events.filter(e=>e.on).length} notes)</option>)}</select></label>
+      <label>Speed <select disabled={playing} value={speed} onChange={e=>setSpeed(Number(e.target.value))}>{[0.5,0.75,1,1.25,1.5,2].map(v=><option key={v} value={v}>{v}x</option>)}</select></label>
+      <label>Octave <select disabled={playing} value={octave} onChange={e=>setOctave(Number(e.target.value))}>{[-2,-1,0,1,2].map(v=><option key={v} value={v}>{v}</option>)}</select></label>
+      <button className="chip" onClick={()=>playing?stop():void play()}>{playing?"Stop MIDI":"Play MIDI"}</button>
+    </>}
+    {error && <span role="alert">{error}</span>}
+  </div>;
+}
+
 /** Sing mode's right column: the song button, the pitch roll, the lyrics, the spectrum with the ring, the song voice, the keys. */
 export function SingRight() {
   // the pronouncing dictionary for the lyrics: here rather than on the mode switch, since the app
@@ -277,6 +403,7 @@ export function SingRight() {
       </Screen>
       <Screen className="s-lyrics" title="Lyrics" tools={inPlugin ? undefined : <LyricsLang />}>
         <Lyrics />
+        {!inPlugin && <MidiAutoplay />}
       </Screen>
       <Screen watch className="s-spec" title="Spectrum" sub={ring ? "Ring on" : ""}>
         <SpectrumView ring={ring} />
